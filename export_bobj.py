@@ -64,6 +64,7 @@ CHANNELS = {
     'scale': ('scale', 1.0),
 }
 
+OBJECT_CURVES = {'location', 'rotation_euler', 'rotation_quaternion', 'rotation_axis_angle', 'scale'}
 ROTATIONS = {'rotation_euler', 'rotation_quaternion', 'rotation_axis_angle'}
 
 
@@ -72,6 +73,7 @@ class Settings:
     use_selection: bool = False
     include_geometry: bool = True
     include_keyframes: bool = True
+    actions: str = 'MATCHING'
     apply_modifiers: bool = True
     join_meshes: bool = True
     start_at_zero: bool = True
@@ -118,6 +120,13 @@ def unique_names(items):
             result[key] = unique
 
     return result
+
+
+def name_list(names, limit=5):
+    names = list(names)
+    more = ' and %d more' % (len(names) - limit) if len(names) > limit else ''
+
+    return ', '.join(names[:limit]) + more
 
 
 def find_armature(ob):
@@ -343,12 +352,35 @@ class Exporter:
             if armature and armature not in self.armatures:
                 self.armatures.append(armature)
 
-        if hidden and self.settings.include_geometry:
-            self.warn('Hidden objects were left out: %s' % ', '.join(hidden))
+        if self.settings.include_geometry:
+            self.check_objects(hidden)
 
         # Meshes that get joined have to be next to each other
         if self.settings.join_meshes:
             self.meshes.sort(key=lambda item: self.armatures.index(item[1]) if item[1] else len(self.armatures))
+
+    def check_objects(self, hidden):
+        """Warn about what the mods will show in another way, or not at all."""
+        if hidden:
+            self.warn('Hidden objects were left out: %s' % name_list(hidden))
+
+        if not self.meshes:
+            self.warn('There is no mesh to export')
+
+        free = [ob.name for ob, armature, _ in self.meshes if not armature]
+
+        if free:
+            self.warn('These meshes have no armature, and BBS won\'t show them: %s' % name_list(free))
+
+        if len(self.armatures) > 1:
+            self.warn('BBS loads only one armature per file, and this one has %d: %s. Try Selection Only' % (
+                len(self.armatures), name_list(ob.name for ob in self.armatures)))
+
+        volume = [ob.name for ob, _, _ in self.meshes for modifier in ob.modifiers
+                  if modifier.type == 'ARMATURE' and modifier.show_viewport and modifier.use_deform_preserve_volume]
+
+        if volume:
+            self.warn('Preserve Volume doesn\'t exist in Minecraft, so these bend differently: %s' % name_list(volume))
 
     def collect_names(self):
         self.armature_names = unique_names((ob, ob.data.name) for ob in self.armatures)
@@ -396,6 +428,9 @@ class Exporter:
 
             animations += found
 
+        if not animations and bpy.data.actions:
+            self.warn('No action fits the exported armatures, so there are no animations in the file')
+
         return animations
 
     def collect_users(self):
@@ -415,6 +450,15 @@ class Exporter:
         return users
 
     def animation_part(self, action, bag):
+        user = self.users.get((action, bag.slot_handle))
+
+        if user and any(curve.data_path in OBJECT_CURVES and not curve.mute for curve in bag.fcurves):
+            self.warn('Action "%s" moves the whole object "%s", and only bones can move in the file. '
+                      'Animate a root bone instead' % (action.name, user.name))
+
+        if self.settings.actions == 'ACTIVE' and not user:
+            return None
+
         curves = bone_curves(bag)
         bones = set(curves)
 
@@ -426,7 +470,7 @@ class Exporter:
         if not bones:
             return None
 
-        armature = self.users.get((action, bag.slot_handle))
+        armature = user
 
         if not armature:
             # Nobody uses this action now, so it's for the armature that has its bones
@@ -434,6 +478,9 @@ class Exporter:
 
             if armature and not bones & set(armature.data.bones.keys()):
                 armature = None
+
+        if not armature and self.settings.actions != 'ALL':
+            return None
 
         if armature and self.settings.bake_animation:
             bones = set(armature.data.bones.keys())
@@ -537,11 +584,19 @@ class Exporter:
             deforming = {bone.name for bone in armature.data.bones if bone.use_deform} if armature else ()
             groups = {group.index: group.name for group in ob.vertex_groups if group.name in deforming}
 
+        unweighted = 0
+
         for position, vertex in zip(positions.tolist(), mesh.vertices):
             self.write('v %.6f %.6f %.6f' % tuple(position))
+            weights = [(bone, 1)] if bone else vertex_weights(vertex, groups)
+            unweighted += not weights
 
-            for name, weight in [(bone, 1)] if bone else vertex_weights(vertex, groups):
+            for name, weight in weights:
                 self.write('vw %s %.6f' % (self.bone_names[name], weight))
+
+        if armature and unweighted:
+            self.warn('%d of %d vertices of "%s" have no weights, so no bone moves them' % (
+                unweighted, len(positions), ob.name))
 
         # Triangles, sorted by material so people can control the drawing order
         triangles = mesh.loop_triangles
