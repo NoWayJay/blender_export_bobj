@@ -16,68 +16,77 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
-# <pep8-80 compliant>
-
-bl_info = {
-    "name": "Blockbuster extended OBJ format",
-    "author": "Campbell Barton, Bastien Montagne, McHorse",
-    "version": (0, 1, 0),
-    "blender": (2, 77, 0),
-    "location": "File > Export",
-    "description": "Export Blockbuster OBJ models (meshes, armatures and keyframes)",
-    "warning": "",
-    "category": "Export"
-}
-
 import bpy
-from bpy.props import (BoolProperty, FloatProperty, StringProperty, EnumProperty)
-from bpy_extras.io_utils import (ExportHelper, orientation_helper_factory, path_reference_mode, axis_conversion)
+from bpy.props import BoolProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper, axis_conversion, orientation_helper
 
-IOOBJOrientationHelper = orientation_helper_factory("IOOBJOrientationHelper", axis_forward='Z', axis_up='Y')
+if "export_bobj" in locals():
+    import importlib
+    importlib.reload(export_bobj)
+else:
+    from . import export_bobj
 
-# Export panel
-class ExportOBJ(bpy.types.Operator, ExportHelper, IOOBJOrientationHelper):
-    # Panel's information
+
+@orientation_helper(axis_forward='Z', axis_up='Y')
+class ExportBOBJ(bpy.types.Operator, ExportHelper):
+    """Export meshes, armatures and keyframes for the S&B and BBS Minecraft mods"""
     bl_idname = "export_scene.bobj"
-    bl_label = 'Export Blockbuster OBJ'
+    bl_label = "Export Blockbuster OBJ"
     bl_options = {'PRESET'}
 
-    # Panel's properties
     filename_ext = ".bobj"
-    filter_glob = StringProperty(default="*.bobj", options={'HIDDEN'})
-    use_selection = BoolProperty(name="Selection Only", description="Export selected objects only", default=False)
-    include_geometry = BoolProperty(name="Export geometry", description="Include meshes in the model's file", default=True)
-    include_keyframes = BoolProperty(name="Export keyframes", description="Include actions in the model's file", default=True)
-    keep_vertex_order = BoolProperty(name="Keep Vertex Order", description="", default=False)
-    path_mode = path_reference_mode
-    check_extension = True
+    filter_glob: StringProperty(default="*.bobj", options={'HIDDEN'})
+
+    use_selection: BoolProperty(
+        name="Selection Only",
+        description="Export selected objects only. The armature of a selected mesh is always included",
+        default=False,
+    )
+    include_geometry: BoolProperty(
+        name="Export Geometry",
+        description="Include meshes and armatures in the file",
+        default=True,
+    )
+    include_keyframes: BoolProperty(
+        name="Export Keyframes",
+        description="Include actions in the file",
+        default=True,
+    )
+    whole_ticks: BoolProperty(
+        name="Whole Ticks",
+        description="Cut keyframe times down to whole Minecraft ticks, like older versions of this add-on. "
+                    "Keys that are close together can end up on the same tick",
+        default=False,
+    )
 
     def execute(self, context):
-        from . import export_bobj
-        from mathutils import Matrix
-        
-        keywords = self.as_keywords(ignore=("axis_forward", "axis_up", "check_existing", "filter_glob", "path_mode"))
-        keywords["global_matrix"] = Matrix.Scale(1, 4) * axis_conversion(to_forward=self.axis_forward, to_up=self.axis_up).to_4x4()
-        
-        return export_bobj.save(context, **keywords)
+        keywords = self.as_keywords(ignore=("axis_forward", "axis_up", "check_existing", "filter_glob", "filepath"))
+        settings = export_bobj.Settings(
+            global_matrix=axis_conversion(to_forward=self.axis_forward, to_up=self.axis_up).to_4x4(),
+            **keywords,
+        )
 
-# Register and stuff
+        try:
+            warnings = export_bobj.save(context, self.filepath, settings)
+        except OSError as error:
+            self.report({'ERROR'}, "Could not write the file: %s" % error)
+            return {'CANCELLED'}
+
+        for warning in warnings:
+            self.report({'WARNING'}, warning)
+
+        return {'FINISHED'}
+
+
 def menu_func_export(self, context):
-    self.layout.operator(ExportOBJ.bl_idname, text="Blockbuster OBJ (.bobj)")
+    self.layout.operator(ExportBOBJ.bl_idname, text="Blockbuster OBJ (.bobj)")
+
 
 def register():
-    bpy.utils.register_module(__name__)
-    bpy.types.INFO_MT_file_export.append(menu_func_export)
+    bpy.utils.register_class(ExportBOBJ)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
+
 
 def unregister():
-    bpy.utils.unregister_module(__name__)
-    bpy.types.INFO_MT_file_export.remove(menu_func_export)
-
-if "bpy" in locals():
-    import importlib
-    
-    if "export_bobj" in locals():
-        importlib.reload(export_bobj)
-
-if __name__ == "__main__":
-    register()
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+    bpy.utils.unregister_class(ExportBOBJ)

@@ -16,393 +16,469 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
-# <pep8 compliant>
+"""Writes .bobj files: OBJ meshes plus vertex weights, armatures and keyframes.
+
+The files are read by the S&B and BBS mods. Their parser splits every line on
+single whitespace characters, so no name written here may contain any.
+"""
 
 import os
+import re
+from collections import namedtuple
+from dataclasses import dataclass, field
 
-import bmesh
 import bpy
-import bpy_extras.io_utils
-import mathutils
+import numpy as np
+from mathutils import Matrix
 
-from progress_report import ProgressReport, ProgressReportSubstep
+# Minecraft runs at 20 ticks per second, and keyframe times are in ticks
+TICKS_PER_SECOND = 20
 
-# Remove spaces from given string (so it would be spaceless)
+GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
+
+BONE_CURVE = re.compile(r'^pose\.bones\["((?:[^"\\]|\\.)*)"\]\.(\w+)$')
+
+# F-Curve property -> channel name in the file and its value at rest
+CHANNELS = {
+    'location': ('location', 0.0),
+    'rotation_euler': ('rotation', 0.0),
+    'scale': ('scale', 1.0),
+}
+
+
+@dataclass
+class Settings:
+    use_selection: bool = False
+    include_geometry: bool = True
+    include_keyframes: bool = True
+    whole_ticks: bool = False
+    global_matrix: Matrix = field(default_factory=Matrix)
+
+
+# Times are in Blender frames until they are written
+Key = namedtuple('Key', 'frame value interpolation left_x left_y right_x right_y')
+
+
 def name_compat(name):
-    return 'None' if name is None else name.replace(' ', '_')
+    return re.sub(r'\s', '_', name)
 
-# Triangulate polygons in given mesh
-def mesh_triangulate(mesh):
-    bm = bmesh.new()
-    bm.from_mesh(mesh)
-    bmesh.ops.triangulate(bm, faces=bm.faces)
-    bm.to_mesh(mesh)
-    bm.free()
 
-# Write given armature to given file with applied matrix
-def write_armature(fw, armature, global_matrix):
-    fw('# Armature data\n')
-    fw('arm_name %s\n' % armature.data.name)
-    
-    if armature.animation_data is not None and armature.animation_data.action is not None:
-        fw ('arm_action %s\n' % name_compat(armature.animation_data.action.name))
-    
-    for bone in armature.data.bones:
-        parent = name_compat(bone.parent.name) if bone.parent is not None else ''
-        
-        tail = bone.matrix_local.copy()
-        tail.translation = bone.tail_local
-        tail = global_matrix * armature.matrix_world * tail
-        
-        vx, vy, vz = tail.translation[:]
-        
-        mat = global_matrix * armature.matrix_world * bone.matrix_local
-        
-        if bone.parent:
-            mat = global_matrix * armature.matrix_world * bone.matrix_local
-        
-        m = ""
-        
-        for xx in range(0, 4):
-            for yy in range(0, 4):
-                m += str(mat.row[xx][yy]) + ' '
-        
-        # Write the bone to the file (name, parent name,)
-        string = 'arm_bone %s %s ' % (name_compat(bone.name), parent)
-        string += '%f %f %f ' % (vx, vy, vz)
-        string += m + '\n'
-        
-        fw(string)
+def unique_names(items):
+    """Map each key of (key, name) pairs to a name without spaces that no other key has.
 
-# Writes all action keyframes
-def write_actions(context, fw):
-    fw('# Animation data\n')
-    
-    # Exporting animation actions
-    for key, action in bpy.data.actions.items():
-        write_action(context, fw, key, action)
-                   
-# Write an action
-def write_action(context, fw, name, action):
-    groups = {}
-    
-    def getOrCreate(key):
-        if key in groups:
-            return groups[key]
-        
-        l = []
-        groups[key] = l
-        
-        return l
-    
-    # Collect groups
-    for fc in action.fcurves:
-        if fc.data_path.startswith('pose.bones["'):
-            key = fc.data_path[12:]
-            key = key[:key.index('"')]
-            
-            getOrCreate(key).append(fc)
-    
-    # Don't write anything if this action is empty
-    if not groups:
-        return
-    
-    fw('an %s\n' % name)
-    
-    for key, group in groups.items():
-        fw('ao %s\n' % name_compat(key))
-        
-        for fcurve in group:
-            data_path = fcurve.data_path
-            index = fcurve.array_index
-            length = len(fcurve.keyframe_points)
-            dvalue = 0
-        
-            if data_path.endswith('location'):
-                data_path = 'location'
-            elif data_path.endswith('rotation_euler'):
-                data_path = 'rotation'
-            elif data_path.endswith('scale'):
-                data_path = 'scale'
-                dvalue = 1
-            else:
-                continue
-            
-            if length <= 0:
+    Names that need no change are kept first, so "Run_Fast" stays as it is even
+    when a "Run Fast" comes before it.
+    """
+    items = list(items)
+    result = {}
+    taken = set()
+
+    for unchanged in (True, False):
+        for key, name in items:
+            if key in result or (name_compat(name) == name and name not in taken) != unchanged:
                 continue
 
-            all_default = True
+            base = unique = name_compat(name)
+            number = 2
 
-            # Prevent writing actions which fully consist out of default values
-            for keyframe in fcurve.keyframe_points:
-                if keyframe.co[1] != dvalue:
-                    all_default = False
+            while unique in taken:
+                unique = '%s_%d' % (base, number)
+                number += 1
 
-                    break;
+            taken.add(unique)
+            result[key] = unique
 
-            if all_default: 
-                continue
-
-            # Write the action group
-            fw('ag %s %d\n' % (data_path, index))
-        
-            last_frame = None
-        
-            for keyframe in fcurve.keyframe_points:
-                # Avoid inserting keyframes with duplicate X value
-                if last_frame == keyframe.co[0]:
-                    continue
-            
-                fw(stringify_keyframe(context, keyframe) + '\n')
-                last_frame = keyframe.co[0]
-
-# Stringify a keyframe
-def stringify_keyframe(context, keyframe):
-    fps = context.scene.render.fps
-    f = 20 / fps
-
-    interp = keyframe.interpolation
-    result = 'kf %d %f %s' % (keyframe.co[0] * f, keyframe.co[1], interp)
-    result += ' %f %f %f %f' % (keyframe.handle_left[0] * f, keyframe.handle_left[1], keyframe.handle_right[0] * f, keyframe.handle_right[1])
-    
     return result
 
-def save(context,
-         filepath,
-         *,
-         keep_vertex_order=False,
-         use_selection=True,
-         include_keyframes=True,
-         include_geometry=True,
-         global_matrix=None):
 
-    _write(context, filepath,
-       EXPORT_KEEP_VERT_ORDER=keep_vertex_order,
-       EXPORT_SEL_ONLY=use_selection,
-       EXPORT_KEYFRAMES=include_keyframes,
-       EXPORT_GEOMETRY=include_geometry,
-       EXPORT_GLOBAL_MATRIX=global_matrix,
-    )
+def find_armature(ob):
+    """The armature that deforms the given object, or the one it is parented to."""
+    for modifier in ob.modifiers:
+        if modifier.type == 'ARMATURE' and modifier.object and modifier.show_viewport:
+            return modifier.object
 
-    return {'FINISHED'}
+    parent = ob.parent
 
-def _write(context, filepath,
-           EXPORT_KEEP_VERT_ORDER,
-           EXPORT_SEL_ONLY, 
-           EXPORT_KEYFRAMES,
-           EXPORT_GEOMETRY,
-           EXPORT_GLOBAL_MATRIX):
-    with ProgressReport(context.window_manager) as progress:
-        scene = context.scene
+    while parent:
+        if parent.type == 'ARMATURE':
+            return parent
 
-        # Exit edit mode before exporting, so current object states are exported properly.
-        if bpy.ops.object.mode_set.poll():
-            bpy.ops.object.mode_set(mode='OBJECT')
+        parent = parent.parent
 
-        objects = context.selected_objects if EXPORT_SEL_ONLY else scene.objects
+    return None
 
-        progress.enter_substeps(1)
-        write_file(context, filepath, objects, scene,
-                   EXPORT_KEEP_VERT_ORDER,
-                   EXPORT_GLOBAL_MATRIX,
-                   EXPORT_KEYFRAMES,
-                   EXPORT_GEOMETRY,
-                   progress)
-        progress.leave_substeps()
 
-def write_file(context, filepath, objects, scene,
-               EXPORT_KEEP_VERT_ORDER=False,
-               EXPORT_GLOBAL_MATRIX=None,
-               EXPORT_KEYFRAMES=True,
-               EXPORT_GEOMETRY=True,
-               progress=ProgressReport()):
-    if EXPORT_GLOBAL_MATRIX is None:
-        EXPORT_GLOBAL_MATRIX = mathutils.Matrix()
+def bone_curves(channelbag):
+    """Group the bone curves of a channelbag as {bone name: [(property, curve)]}."""
+    bones = {}
 
-    def veckey3d(v):
-        return round(v.x, 4), round(v.y, 4), round(v.z, 4)
+    for curve in channelbag.fcurves:
+        match = BONE_CURVE.match(curve.data_path)
 
-    def veckey2d(v):
-        return round(v[0], 5), round(v[1], 5)
+        if match and not curve.mute and not (curve.group and curve.group.mute):
+            name = bpy.utils.unescape_identifier(match.group(1))
+            bones.setdefault(name, []).append((match.group(2), curve))
 
-    with ProgressReportSubstep(progress, 2, "BOBJ Export path: %r" % filepath, "BOBJ Export Finished") as subprogress1:
-        with open(filepath, "w", encoding="utf8", newline="\n") as f:
-            fw = f.write
+    return bones
 
-            # Write Header
-            fw('# Blender v%s Blockbuster OBJ File: %r\n' % (bpy.app.version_string, os.path.basename(bpy.data.filepath)))
-            fw('# www.blender.org\n')
 
-            # Initialize totals, these are updated each object
-            totverts = totuvco = totno = 1
-            face_vert_index = 1
-            
-            # Export all meshes
-            if EXPORT_GEOMETRY:
-                subprogress1.enter_substeps(len(objects))
-                for i, ob_main in enumerate(objects):
-                    # ignore dupli children
-                    if ob_main.parent and ob_main.parent.dupli_type in {'VERTS', 'FACES'}:
-                        # XXX
-                        subprogress1.step("Ignoring %s, dupli child..." % ob_main.name)
-                        continue
+def action_channelbags(action):
+    for layer in action.layers:
+        for strip in layer.strips:
+            if strip.type == 'KEYFRAME':
+                yield from strip.channelbags
 
-                    obs = [(ob_main, ob_main.matrix_world)]
-                    if ob_main.dupli_type != 'NONE':
-                        # XXX
-                        print('creating dupli_list on', ob_main.name)
-                        ob_main.dupli_list_create(scene)
 
-                        obs += [(dob.object, dob.matrix) for dob in ob_main.dupli_list]
+def curve_keys(curve):
+    """Keys of a curve, with handles shortened the way Blender does when it plays them."""
+    points = []
 
-                        # XXX debug print
-                        print(ob_main.name, 'has', len(obs) - 1, 'dupli children')
+    for point in curve.keyframe_points:
+        # Two keys can't share the same time
+        if not points or points[-1].co[0] != point.co[0]:
+            points.append(point)
 
-                    subprogress1.enter_substeps(len(obs))
-                    for ob, ob_mat in obs:
-                        with ProgressReportSubstep(subprogress1, 6) as subprogress2:
-                            uv_unique_count = no_unique_count = 0
+    keys = []
 
-                            # Exporting armature data
-                            if ob.type == 'ARMATURE':
-                                write_armature(fw, ob, EXPORT_GLOBAL_MATRIX)
+    for i, point in enumerate(points):
+        x, y = point.co
+        left_x, left_y = point.handle_left
+        right_x, right_y = point.handle_right
 
-                            try:
-                                me = ob.to_mesh(scene, False, 'PREVIEW', calc_tessface=False)
-                            except RuntimeError:
-                                me = None
+        if i > 0:
+            left_x, left_y = fit_handle(x, y, left_x, left_y, x - points[i - 1].co[0])
 
-                            if me is None:
-                                continue
+        if i + 1 < len(points):
+            right_x, right_y = fit_handle(x, y, right_x, right_y, points[i + 1].co[0] - x)
 
-                            # Transform object's and global matrix and triangulate the mesh
-                            me.transform(EXPORT_GLOBAL_MATRIX * ob_mat)
-                            mesh_triangulate(me)
+        keys.append(Key(x, y, point.interpolation, left_x, left_y, right_x, right_y))
 
-                            # Prepare UV data
-                            faceuv = len(me.uv_textures) > 0
-                            
-                            if faceuv:
-                                uv_texture = me.uv_textures.active.data[:]
-                                uv_layer = me.uv_layers.active.data[:]
+    return keys
 
-                            me_verts = me.vertices[:]
 
-                            # Make our own list so it can be sorted to reduce context switching
-                            face_index_pairs = [(face, index) for index, face in enumerate(me.polygons)]
+def fit_handle(x, y, handle_x, handle_y, length):
+    """A handle can't reach past the next key: Blender scales it down to fit."""
+    reach = abs(handle_x - x)
 
-                            # If there is no data to write, skip it
-                            if not (len(face_index_pairs) + len(me.vertices)):  
-                                bpy.data.meshes.remove(me)
-                                continue
+    if reach <= length:
+        return handle_x, handle_y
 
-                            if face_index_pairs:
-                                me.calc_normals_split()
+    factor = length / reach
 
-                            loops = me.loops
+    return x + (handle_x - x) * factor, y + (handle_y - y) * factor
 
-                            # Sort by Material, then images
-                            # so we dont over context switch in the obj file.
-                            if faceuv:
-                                sort_func = lambda a: (a[0].material_index, hash(uv_texture[a[1]].image), a[0].use_smooth)
-                            else:
-                                sort_func = lambda a: a[0].use_smooth
 
-                            face_index_pairs.sort(key=sort_func)
+def is_default(keys, default):
+    """Whether these keys never leave the rest value."""
+    for i, key in enumerate(keys):
+        if key.value != default:
+            return False
 
-                            del sort_func
+        if key.interpolation == 'BEZIER' and i + 1 < len(keys):
+            if key.right_y != default or keys[i + 1].left_y != default:
+                return False
 
-                            fw('# Mesh data\n')
-                            # Write out the object's name and parent armature (if it has any)
-                            fw('o %s\n' % name_compat(ob.name))
-                            
-                            if ob.parent and ob.parent.type == 'ARMATURE':
-                                fw('o_arm %s\n' % name_compat(ob.parent.data.name))
+    return True
 
-                            subprogress2.step()
 
-                            # Write vertices and weights
-                            for v in me_verts:
-                                fw('v %.6f %.6f %.6f\n' % v.co[:])
-                                
-                                for vgroup in v.groups:
-                                    fw('vw %s %.6f\n' % (name_compat(ob.vertex_groups[vgroup.group].name), vgroup.weight))
+class Exporter:
+    def __init__(self, context, settings):
+        self.context = context
+        self.settings = settings
+        self.lines = []
+        self.warnings = []
 
-                            subprogress2.step()
+        # OBJ indices start at 1 and count through the whole file
+        self.vertex_offset = self.uv_offset = self.normal_offset = 1
 
-                            # Export UVs
-                            if faceuv:
-                                uv = f_index = uv_index = uv_key = uv_val = uv_ls = None
-                                uv_face_mapping = [None] * len(face_index_pairs)
+        self.collect_objects()
+        self.collect_names()
 
-                                uv_dict = {}
-                                uv_get = uv_dict.get
-                                for f, f_index in face_index_pairs:
-                                    uv_ls = uv_face_mapping[f_index] = []
-                                    for uv_index, l_index in enumerate(f.loop_indices):
-                                        uv = uv_layer[l_index].uv
-                                        uv_key = loops[l_index].vertex_index, veckey2d(uv)
+    def write(self, line):
+        self.lines.append(line)
 
-                                        uv_val = uv_get(uv_key)
-                                        if uv_val is None:
-                                            uv_val = uv_dict[uv_key] = uv_unique_count
-                                            fw('vt %.4f %.4f\n' % uv[:])
-                                            uv_unique_count += 1
-                                        uv_ls.append(uv_val)
+    def warn(self, message):
+        if message not in self.warnings:
+            self.warnings.append(message)
 
-                                del uv_dict, uv, f_index, uv_index, uv_ls, uv_get, uv_key, uv_val
+    # What to export
 
-                            subprogress2.step()
+    def collect_objects(self):
+        if self.settings.use_selection:
+            objects = list(self.context.view_layer.objects.selected)
+        else:
+            objects = list(self.context.scene.objects)
 
-                            # Export normals
-                            no_key = no_val = None
-                            normals_to_idx = {}
-                            no_get = normals_to_idx.get
-                            loops_to_normals = [0] * len(loops)
-                            for f, f_index in face_index_pairs:
-                                for l_idx in f.loop_indices:
-                                    no_key = veckey3d(loops[l_idx].normal)
-                                    no_val = no_get(no_key)
-                                    if no_val is None:
-                                        no_val = normals_to_idx[no_key] = no_unique_count
-                                        fw('vn %.4f %.4f %.4f\n' % no_key)
-                                        no_unique_count += 1
-                                    loops_to_normals[l_idx] = no_val
-                            del normals_to_idx, no_get, no_key, no_val
+        self.armatures = [ob for ob in objects if ob.type == 'ARMATURE']
+        self.meshes = []
 
-                            subprogress2.step()
+        for ob in objects:
+            if ob.type not in GEOMETRY_TYPES:
+                continue
 
-                            # Finally write out face indices
-                            for f, f_index in face_index_pairs:
-                                f_v = [(vi, me_verts[v_idx], l_idx) for vi, (v_idx, l_idx) in enumerate(zip(f.vertices, f.loop_indices))]
+            armature = find_armature(ob)
+            self.meshes.append((ob, armature))
 
-                                fw('f')
-                                for vi, v, li in f_v:
-                                    # vertex, UV, normal
-                                    fw(" %d/%d/%d" % (totverts + v.index, totuvco + uv_face_mapping[f_index][vi], totno + loops_to_normals[li]))  
-                                                    
-                                    face_vert_index += len(f_v)
-                                fw('\n')
+            # A mesh can't be loaded without the armature it names
+            if armature and armature not in self.armatures:
+                self.armatures.append(armature)
 
-                            subprogress2.step()
+    def collect_names(self):
+        self.armature_names = unique_names((ob, ob.data.name) for ob in self.armatures)
+        self.mesh_names = unique_names((ob, ob.name) for ob, _ in self.meshes)
 
-                            # Make the indices global rather then per mesh
-                            totverts += len(me_verts)
-                            totuvco += uv_unique_count
-                            totno += no_unique_count
+        # Actions refer to bones by name only, so a bone name maps to the same
+        # name in every armature
+        bones = {bone.name: None for ob in self.armatures for bone in ob.data.bones}
+        self.animations = self.collect_animations() if self.settings.include_keyframes else []
 
-                            # clean up
-                            bpy.data.meshes.remove(me)
+        for _, _, curves in self.animations:
+            bones.update(dict.fromkeys(curves))
 
-                    if ob_main.dupli_type != 'NONE':
-                        ob_main.dupli_list_clear()
+        self.bone_names = unique_names((name, name) for name in bones)
+        self.action_names = unique_names((key, name) for key, name, _ in self.animations)
 
-                    subprogress1.leave_substeps("Finished writing geometry of '%s'." % ob_main.name)
-                
-                subprogress1.leave_substeps()
+    def collect_animations(self):
+        """List (key, name, bone curves) of every action that moves bones.
 
-            # Write keyframes to the file   
-            if EXPORT_KEYFRAMES:
-                write_actions(context, fw)
-            
-        subprogress1.step("Finished exporting geometry")
+        Since Blender 4.4 an action holds one set of curves per slot. Slots that
+        move different bones play together, so they go in the same animation.
+        Slots that move the same bones can't, so they get an animation each.
+        """
+        used_slots = {
+            (ob.animation_data.action, ob.animation_data.action_slot_handle)
+            for ob in self.armatures if ob.animation_data and ob.animation_data.action
+        }
+        animations = []
+
+        for action in bpy.data.actions:
+            found = []
+
+            # The slots of the exported armatures keep the plain action name
+            for bag in sorted(action_channelbags(action), key=lambda bag: (action, bag.slot_handle) not in used_slots):
+                curves = bone_curves(bag)
+
+                if not curves:
+                    continue
+
+                if found and not any(curves.keys() & other.keys() for _, _, other in found):
+                    found[0][2].update(curves)
+                elif found:
+                    found.append(((action, bag.slot_handle), '%s_%s' % (action.name, bag.slot.name_display), curves))
+                else:
+                    found.append(((action, bag.slot_handle), action.name, curves))
+
+            animations += found
+
+        return animations
+
+    # Writing
+
+    def export(self):
+        self.write('# Blender v%s Blockbuster OBJ File: %r' % (
+            bpy.app.version_string, os.path.basename(bpy.data.filepath)))
+        self.write('# www.blender.org')
+
+        if self.settings.include_geometry:
+            self.depsgraph = self.context.evaluated_depsgraph_get()
+
+            for ob in self.armatures:
+                self.write_armature(ob)
+
+            for ob, armature in self.meshes:
+                self.write_mesh(ob, armature)
+
+        if self.settings.include_keyframes:
+            self.write('# Animation data')
+
+            for key, _, curves in self.animations:
+                self.write_animation(self.action_names[key], curves)
+
+        return '\n'.join(self.lines) + '\n'
+
+    def write_armature(self, ob):
+        self.write('# Armature data')
+        self.write('arm_name %s' % self.armature_names[ob])
+
+        animation_data = ob.animation_data
+
+        if animation_data and animation_data.action:
+            name = self.action_names.get((animation_data.action, animation_data.action_slot_handle))
+
+            if name:
+                self.write('arm_action %s' % name)
+
+        matrix = self.settings.global_matrix @ ob.matrix_world
+
+        for bone in ob.data.bones:
+            parent = self.bone_names[bone.parent.name] if bone.parent else ''
+            tail = matrix @ bone.tail_local
+            values = ' '.join(str(value) for row in matrix @ bone.matrix_local for value in row)
+
+            self.write('arm_bone %s %s %f %f %f %s' % (self.bone_names[bone.name], parent, *tail, values))
+
+    def write_mesh(self, ob, armature):
+        mesh = ob.to_mesh(preserve_all_data_layers=True, depsgraph=self.depsgraph)
+
+        try:
+            if mesh:
+                mesh.calc_loop_triangles()
+
+                if len(mesh.loop_triangles):
+                    self.write('# Mesh data')
+                    self.write('o %s' % self.mesh_names[ob])
+
+                    if armature:
+                        self.write('o_arm %s' % self.armature_names[armature])
+
+                    self.write_mesh_data(ob, mesh, self.settings.global_matrix @ ob.matrix_world, armature)
+        finally:
+            ob.to_mesh_clear()
+
+    def write_mesh_data(self, ob, mesh, matrix, armature):
+        transform = np.array(matrix)
+        linear = transform[:3, :3]
+
+        # Vertices and their weights
+        positions = read(mesh.vertices, 'co', 3) @ linear.T + transform[:3, 3]
+
+        for position, vertex in zip(positions.tolist(), mesh.vertices):
+            self.write('v %.6f %.6f %.6f' % tuple(position))
+
+            # Both mods look weights up in the mesh's armature, so without one they fail
+            if armature:
+                for name, weight in self.vertex_weights(ob, vertex):
+                    self.write('vw %s %.6f' % (name, weight))
+
+        # Triangles, sorted by material so people can control the drawing order
+        triangles = mesh.loop_triangles
+        corners = read(triangles, 'loops', 3, np.int32)
+        order = np.lexsort((read(triangles, 'use_smooth', 1, bool).ravel(),
+                            read(triangles, 'material_index', 1, np.int32).ravel()))
+        corners = corners[order]
+
+        # A mirrored object turns its faces inside out
+        if np.linalg.det(linear) < 0:
+            corners = corners[:, ::-1]
+
+        used = corners.ravel()
+        vertices = read(mesh.loops, 'vertex_index', 1, np.int32).ravel()[used]
+
+        # Texture coordinates
+        layer = mesh.uv_layers.active
+        uvs = read(layer.uv, 'vector', 2)[used] if layer else np.zeros((len(used), 2))
+        uvs, uv_indices = unique_rows(uvs, 6)
+
+        for uv in uvs.tolist():
+            self.write('vt %.6f %.6f' % tuple(uv))
+
+        # Normals
+        normals = read(mesh.corner_normals, 'vector', 3)[used] @ np.linalg.pinv(linear)
+        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+        normals = normals / np.where(lengths > 0, lengths, 1)
+        normals, normal_indices = unique_rows(normals, 4)
+
+        for normal in normals.tolist():
+            self.write('vn %.4f %.4f %.4f' % tuple(normal))
+
+        # Faces
+        indices = np.stack((
+            vertices + self.vertex_offset,
+            uv_indices + self.uv_offset,
+            normal_indices + self.normal_offset,
+        ), axis=1).reshape(-1, 9)
+
+        for face in indices.tolist():
+            self.write('f %d/%d/%d %d/%d/%d %d/%d/%d' % tuple(face))
+
+        self.vertex_offset += len(positions)
+        self.uv_offset += len(uvs)
+        self.normal_offset += len(normals)
+
+    def vertex_weights(self, ob, vertex):
+        """List (exported bone name, weight) of a vertex."""
+        groups = ob.vertex_groups
+        weights = []
+
+        for item in vertex.groups:
+            if item.group < len(groups):
+                name = groups[item.group].name
+                weights.append((self.bone_names.get(name) or name_compat(name), item.weight))
+
+        return weights
+
+    def write_animation(self, name, curves):
+        self.write('an %s' % name)
+
+        for bone, group in curves.items():
+            self.write('ao %s' % self.bone_names[bone])
+
+            for path, index, keys in self.bone_channels(group):
+                self.write('ag %s %d' % (path, index))
+
+                for key in keys:
+                    self.write_key(key)
+
+    def bone_channels(self, curves):
+        """List (channel name, axis, keys) of the curves the mods can play."""
+        channels = []
+
+        for prop, curve in curves:
+            if prop not in CHANNELS:
+                continue
+
+            path, default = CHANNELS[prop]
+            keys = curve_keys(curve)
+
+            if not is_default(keys, default):
+                channels.append((path, curve.array_index, keys))
+
+        return channels
+
+    def write_key(self, key):
+        render = self.context.scene.render
+        ticks = TICKS_PER_SECOND * render.fps_base / render.fps
+        time = key.frame * ticks
+
+        self.write('kf %s %f %s %f %f %f %f' % (
+            int(time) if self.settings.whole_ticks else '%f' % time, key.value, key.interpolation,
+            key.left_x * ticks, key.left_y, key.right_x * ticks, key.right_y))
+
+
+def read(collection, attribute, width, dtype=np.float32):
+    """Read an attribute of a whole collection as rows of numbers."""
+    data = np.empty(len(collection) * width, dtype)
+    collection.foreach_get(attribute, data)
+
+    return data.reshape(-1, width)
+
+
+def unique_rows(rows, decimals):
+    """Drop repeated rows. Returns the rows left and where each original row went."""
+    # Adding zero turns -0.0 into 0.0
+    rows, indices = np.unique(np.round(rows.astype(np.float64), decimals) + 0.0, axis=0, return_inverse=True)
+
+    return rows, indices.ravel()
+
+
+def save(context, filepath, settings):
+    """Export to the given file and return the list of warnings for the user."""
+    # Changes made in edit mode only reach the object when leaving it
+    active = context.view_layer.objects.active
+    mode = active.mode if active else 'OBJECT'
+
+    if mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+    try:
+        exporter = Exporter(context, settings)
+        text = exporter.export()
+    finally:
+        if mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode=mode)
+
+    # Written in one go, so a failed export never leaves half a file
+    with open(filepath, 'w', encoding='utf-8', newline='\n') as file:
+        file.write(text)
+
+    return exporter.warnings
