@@ -1,15 +1,22 @@
-This is source code of BOBJ exporter add-on for **Blender 2.7.\***. **BOBJ** is an extension of OBJ format that provides also vertex weights, armature information and bone animations (in form of keyframes). It's used by [S&B Minecraft mod](https://github.com/mchorse/snb).
+# Blockbuster OBJ exporter for Blender
+
+Exports **BOBJ** files from **Blender 4.5 LTS or newer**. BOBJ is an extension of the OBJ format that adds vertex weights, armatures and bone animations (in form of keyframes). It's used by the [S&B](https://github.com/mchorse/snb) and [BBS](https://github.com/mchorse/bbs-mod) Minecraft mods.
 
 This add-on is based (i.e. modified to suit my format needs) on the bundled `io_scene_obj` Blender add-on (written by Campbell Barton and Bastien Montagne) which is under **GPL license** (see Python source code for license header). To comply with GPL license, the list of changes from the original source code is available in `CHANGES.md`. 
 
-## Installing for 2.7\*
+## Installing
 
-To install this add-on, download [this](https://github.com/mchorse/io_export_bobj/releases/download/0.1-2.7/io_export_bobj.zip) file, open Blender 2.7.\*, File > User Preferences > Add-ons > **Install Add-on From File...** and pick the ZIP you downloaded in Blender's file browser.
+1. Download this repository as a ZIP: **Code > Download ZIP**.
+2. In Blender, open **Edit > Preferences > Get Extensions**.
+3. Open the drop-down menu in the top right corner and pick **Install from Disk...**
+4. Choose the ZIP you downloaded.
 
-After that, the exporter menu item should be available under File > Export. If it's not, make sure **that the add-on is enabled** in Add-ons tab of User Preferences!
+The exporter is under **File > Export > Blockbuster OBJ (.bobj)**.
 
-## Installing for 2.8+
+For Blender 2.7 and 2.8, use [McHorse's downloads](https://github.com/mchorse/io_export_bobj/releases).
 
-To install this add-on, download [this](https://github.com/mchorse/io_export_bobj/releases/download/0.1-2.8/io_export_bobj.zip) file, open Blender 2.8+, Edit > Preferences > Add-ons > **Install...** and pick the ZIP you downloaded in Blender's file browser. Once the add-on will appear in the list, enable it.
+## Tests
 
-After that, the exporter menu item should be available under File > Export. If it's not, make sure **that the add-on is enabled** in Add-ons tab of User Preferences!
+```
+blender --background --factory-startup --python-exit-code 1 --python tests/run.py
+```
