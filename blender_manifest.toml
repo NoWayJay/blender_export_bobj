@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "io_export_bobj"
-version = "0.2.0"
+version = "1.0.0"
 name = "Blockbuster OBJ (BOBJ) Exporter"
 tagline = "Export meshes, armatures and keyframes for the S&B and BBS mods"
 maintainer = "NoWayJay"

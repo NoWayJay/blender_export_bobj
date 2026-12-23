@@ -1,0 +1,63 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  blender:
+    name: Blender ${{ matrix.blender }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        blender: [4.5.18, 5.2.0, 5.2.6, 5.3.1]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Get Blender
+        env:
+          VERSION: ${{ matrix.blender }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends libegl1 libgl1 libsm6 libxfixes3 libxi6 libxkbcommon0 libxrender1 libxxf86vm1
+          file="blender-$VERSION-linux-x64.tar.xz"
+          folder="https://download.blender.org/release/Blender${VERSION%.*}"
+          mkdir "$RUNNER_TEMP/blender"
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "$folder/$file"
+          curl -sSfL "$folder/blender-$VERSION.sha256" | grep " $file\$" | sha256sum -c -
+          tar xf "$file" -C blender --strip-components=1
+          echo "$RUNNER_TEMP/blender" >> "$GITHUB_PATH"
+      - name: Test
+        run: blender --background --factory-startup --python-exit-code 1 --python tests/run.py
+      - name: Build the ZIP
+        run: blender --command extension build --output-dir "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v7
+        if: matrix.blender == '5.2.0'
+        with:
+          name: extension
+          path: ${{ runner.temp }}/io_export_bobj-*.zip
+
+  # Publishing a release on GitHub adds the ZIP that people install to it
+  release:
+    if: github.event_name == 'release'
+    needs: blender
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: extension
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" io_export_bobj-*.zip --repo "$GITHUB_REPOSITORY"

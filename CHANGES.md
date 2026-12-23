@@ -1,5 +1,12 @@
 # Changes
 
+## 1.0.0
+
+* The export options are grouped in panels
+* The Actions option chooses which actions are exported. Actions of armatures that aren't exported are left out by default
+* Warnings after the export about what Minecraft shows in another way: vertices without weights, meshes without an armature, several armatures, Preserve Volume, hidden objects, and motion that needs Bake Animation
+* GitHub runs the tests in every supported Blender version, and attaches the ZIP to releases
+
 ## 0.2.0
 
 * Works in Blender 4.5 LTS, 5.2 LTS and 5.3, and installs as an extension. Blender 2.7 to 4.4 are no longer supported
