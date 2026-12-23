@@ -1,21 +1,12 @@
 import math
-import os
-import tempfile
 import unittest
 
 import bpy
 import numpy as np
 
 import scenes
-from bobj import Model, sample
-
-
-def export(**options):
-    with tempfile.TemporaryDirectory() as folder:
-        path = os.path.join(folder, 'model.bobj')
-        assert bpy.ops.export_scene.bobj(filepath=path, **options) == {'FINISHED'}
-
-        return Model(path)
+from bobj import sample
+from scenes import export
 
 
 class PortTest(unittest.TestCase):
@@ -112,7 +103,7 @@ class PortTest(unittest.TestCase):
         scenes.reset(24)
         rig = scenes.rig()
         scenes.animate(rig, 'Walk', 'arm', 'location', {3: (1, 0, 0), 9: (2, 0, 0)})
-        self.assertEqual([key[0] for key in export(whole_ticks=True).actions['Walk']['arm']['location', 0]], [2, 7])
+        self.assertEqual([key[0] for key in export(whole_ticks=True, start_at_zero=False).actions['Walk']['arm']['location', 0]], [2, 7])
 
     def test_curves_play_like_blender(self):
         rig = scenes.rig()
@@ -162,7 +153,7 @@ class PortTest(unittest.TestCase):
         rig = scenes.rig()
         scenes.box('Body', rig)
         scenes.box('Hat', rig, uv=False)
-        model = export()
+        model = export(join_meshes=False)
         used = {corner[0] for face in model.meshes['Hat']['faces'] for corner in face}
         self.assertEqual(used, set(range(8, 16)))
 

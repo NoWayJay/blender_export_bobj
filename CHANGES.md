@@ -16,6 +16,20 @@
 * Removed the Keep Vertex Order option, which did nothing, and the export of instances
 * Added automatic tests
 
+What Minecraft plays now matches what Blender shows:
+
+* Modifiers are applied, so Mirror, Subdivision and others are exported. The Apply Modifiers option turns it off
+* Quaternion, axis-angle and all Euler rotation orders are exported, and not only XYZ
+* The new Bake Animation option records constraints (IK), drivers and special bone settings
+* Easing types, curve modifiers and baked curves that the mods don't know are turned into keys
+* Meshes parented to a bone follow it
+* The meshes of an armature are joined in one, because BBS shows only one mesh. The Join Meshes option turns it off
+* Actions start at once, and not at the frame of their first key. The Start at Zero option turns it off
+* Weights: only deforming bones, the four strongest of each vertex, adding up to 1
+* The pose of the current frame no longer changes the exported mesh
+* The location of connected bones is left out, because Blender ignores it
+* Hidden objects and custom bone shapes are left out
+
 ## From `io_scene_obj` to `io_export_bobj`
 
 Changes made to `io_scene_obj` to form `io_export_bobj`:

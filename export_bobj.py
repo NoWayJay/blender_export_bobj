@@ -22,21 +22,40 @@ The files are read by the S&B and BBS mods. Their parser splits every line on
 single whitespace characters, so no name written here may contain any.
 """
 
+import math
 import os
 import re
 from collections import namedtuple
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import bpy
 import numpy as np
-from mathutils import Matrix
+from mathutils import Euler, Matrix, Quaternion
 
 # Minecraft runs at 20 ticks per second, and keyframe times are in ticks
 TICKS_PER_SECOND = 20
 
 GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
 
-BONE_CURVE = re.compile(r'^pose\.bones\["((?:[^"\\]|\\.)*)"\]\.(\w+)$')
+BONE_PATH = re.compile(r'^pose\.bones\["((?:[^"\\]|\\.)*)"\]')
+BONE_CURVE = re.compile(BONE_PATH.pattern + r'\.(\w+)$')
+
+PROPERTY_PATH = re.compile(r'^(?:(.*)\.)?(\w+)$|^(.*)\["((?:[^"\\]|\\.)*)"\]$')
+
+# How far a simplified curve may be from the real one, in units and radians
+TOLERANCE = 0.0001
+
+# Motion that the mods can't play from its keys is recorded at least this often.
+# Minecraft draws more often than it ticks, so a fast turn needs steps between ticks
+SAMPLES_PER_SECOND = 60
+
+# Both mods use up to four bones per vertex, and ignore weights below this one
+MAX_WEIGHTS = 4
+MIN_WEIGHT = 0.01
+
+# How long before a sudden jump its last value is repeated, in frames
+STEP = 0.001
 
 # F-Curve property -> channel name in the file and its value at rest
 CHANNELS = {
@@ -45,18 +64,28 @@ CHANNELS = {
     'scale': ('scale', 1.0),
 }
 
+ROTATIONS = {'rotation_euler', 'rotation_quaternion', 'rotation_axis_angle'}
+
 
 @dataclass
 class Settings:
     use_selection: bool = False
     include_geometry: bool = True
     include_keyframes: bool = True
+    apply_modifiers: bool = True
+    join_meshes: bool = True
+    start_at_zero: bool = True
+    bake_animation: bool = False
     whole_ticks: bool = False
     global_matrix: Matrix = field(default_factory=Matrix)
 
 
 # Times are in Blender frames until they are written
 Key = namedtuple('Key', 'frame value interpolation left_x left_y right_x right_y')
+
+# The curves of one action slot. The armature is the one they are made for, if known
+Part = namedtuple('Part', 'armature bag curves bones')
+Animation = namedtuple('Animation', 'action slots name parts')
 
 
 def name_compat(name):
@@ -92,20 +121,20 @@ def unique_names(items):
 
 
 def find_armature(ob):
-    """The armature that deforms the given object, or the one it is parented to."""
+    """The armature that moves an object, and the bone if it follows only that one."""
     for modifier in ob.modifiers:
         if modifier.type == 'ARMATURE' and modifier.object and modifier.show_viewport:
-            return modifier.object
+            return modifier.object, None
 
-    parent = ob.parent
+    while ob.parent:
+        if ob.parent.type == 'ARMATURE':
+            follows_bone = ob.parent_type == 'BONE' and ob.parent_bone in ob.parent.data.bones
 
-    while parent:
-        if parent.type == 'ARMATURE':
-            return parent
+            return ob.parent, ob.parent_bone if follows_bone else None
 
-        parent = parent.parent
+        ob = ob.parent
 
-    return None
+    return None, None
 
 
 def bone_curves(channelbag):
@@ -170,15 +199,96 @@ def fit_handle(x, y, handle_x, handle_y, length):
 
 def is_default(keys, default):
     """Whether these keys never leave the rest value."""
-    for i, key in enumerate(keys):
-        if key.value != default:
-            return False
+    values = [key.value for key in keys]
 
-        if key.interpolation == 'BEZIER' and i + 1 < len(keys):
-            if key.right_y != default or keys[i + 1].left_y != default:
-                return False
+    for key, following in zip(keys, keys[1:]):
+        if key.interpolation == 'BEZIER':
+            values += (key.right_y, following.left_y)
 
-    return True
+    return all(abs(value - default) < TOLERANCE / 10 for value in values)
+
+
+def is_playable(curve):
+    """Whether the mods can play a curve from its keys alone."""
+    return (
+        len(curve.keyframe_points) > 0
+        and all(modifier.mute for modifier in curve.modifiers)
+        and all(point.interpolation in {'CONSTANT', 'LINEAR', 'BEZIER'} for point in curve.keyframe_points[:-1])
+    )
+
+
+def sample_frames(curves, start, end, render):
+    """Regular steps in a range, whole frames included, plus the exact times where the curves have keys."""
+    steps = math.ceil(SAMPLES_PER_SECOND * render.fps_base / render.fps)
+    frames = {start, end, *(i / steps for i in range(math.ceil(start * steps), math.floor(end * steps) + 1))}
+
+    for curve in curves:
+        points = curve.keyframe_points
+
+        for i, point in enumerate(points):
+            frames.add(point.co[0])
+
+            if i > 0 and points[i - 1].interpolation == 'CONSTANT':
+                frames.add(point.co[0] - STEP)
+
+    return sorted(frame for frame in frames if start <= frame <= end)
+
+
+def curves_range(curves):
+    ranges = [curve.range() for curve in curves if not curve.is_empty]
+
+    return min(start for start, _ in ranges), max(end for _, end in ranges)
+
+
+def linear_keys(frames, values):
+    """Keys that follow the given samples, without the ones a straight line makes useless."""
+    frames, values = np.array(frames, float), np.array(values, float)
+    keep = {0, len(frames) - 1}
+    pending = [(0, len(frames) - 1)]
+
+    while pending:
+        first, last = pending.pop()
+
+        if last - first < 2:
+            continue
+
+        line = np.interp(frames[first:last + 1], frames[[first, last]], values[[first, last]])
+        distance = np.abs(values[first:last + 1] - line)
+        farthest = int(distance.argmax())
+
+        if distance[farthest] > TOLERANCE:
+            keep.add(first + farthest)
+            pending += (first, first + farthest), (first + farthest, last)
+
+    return [Key(frames[i], values[i], 'LINEAR', frames[i], values[i], frames[i], values[i]) for i in sorted(keep)]
+
+
+def rotation_property(pose_bone, curves):
+    """The rotation property that a bone uses. Blender ignores curves of the others."""
+    if pose_bone:
+        mode = pose_bone.rotation_mode
+    else:
+        properties = {prop for prop, _ in curves}
+        mode = next((mode for mode, prop in (
+            ('XYZ', 'rotation_euler'),
+            ('QUATERNION', 'rotation_quaternion'),
+            ('AXIS_ANGLE', 'rotation_axis_angle'),
+        ) if prop in properties), 'XYZ')
+
+    return mode, {
+        'QUATERNION': 'rotation_quaternion',
+        'AXIS_ANGLE': 'rotation_axis_angle',
+    }.get(mode, 'rotation_euler')
+
+
+def rotation_matrix(mode, values):
+    if mode == 'QUATERNION':
+        return Quaternion(values).normalized().to_matrix()
+
+    if mode == 'AXIS_ANGLE':
+        return Quaternion(values[1:], values[0]).to_matrix()
+
+    return Euler(values, mode).to_matrix()
 
 
 class Exporter:
@@ -209,68 +319,126 @@ class Exporter:
         else:
             objects = list(self.context.scene.objects)
 
-        self.armatures = [ob for ob in objects if ob.type == 'ARMATURE']
+        # Shapes that only decorate the bones of a rig aren't part of the model
+        shapes = {bone.custom_shape for ob in self.context.scene.objects if ob.type == 'ARMATURE'
+                  for bone in ob.pose.bones}
+        hidden = []
+
+        self.armatures = []
         self.meshes = []
 
         for ob in objects:
-            if ob.type not in GEOMETRY_TYPES:
-                continue
+            visible = ob.visible_get()
 
-            armature = find_armature(ob)
-            self.meshes.append((ob, armature))
+            if ob.type == 'ARMATURE' and (visible or not self.settings.include_geometry):
+                self.armatures.append(ob)
+            elif ob.type in GEOMETRY_TYPES and ob not in shapes:
+                if visible:
+                    self.meshes.append((ob, *find_armature(ob)))
+                else:
+                    hidden.append(ob.name)
 
-            # A mesh can't be loaded without the armature it names
+        # A mesh can't be loaded without the armature it names
+        for _, armature, _ in self.meshes:
             if armature and armature not in self.armatures:
                 self.armatures.append(armature)
 
+        if hidden and self.settings.include_geometry:
+            self.warn('Hidden objects were left out: %s' % ', '.join(hidden))
+
+        # Meshes that get joined have to be next to each other
+        if self.settings.join_meshes:
+            self.meshes.sort(key=lambda item: self.armatures.index(item[1]) if item[1] else len(self.armatures))
+
     def collect_names(self):
         self.armature_names = unique_names((ob, ob.data.name) for ob in self.armatures)
-        self.mesh_names = unique_names((ob, ob.name) for ob, _ in self.meshes)
+        self.mesh_names = unique_names((ob, ob.name) for ob, _, _ in self.meshes)
 
         # Actions refer to bones by name only, so a bone name maps to the same
         # name in every armature
         bones = {bone.name: None for ob in self.armatures for bone in ob.data.bones}
         self.animations = self.collect_animations() if self.settings.include_keyframes else []
 
-        for _, _, curves in self.animations:
-            bones.update(dict.fromkeys(curves))
+        for animation in self.animations:
+            for part in animation.parts:
+                bones.update(dict.fromkeys(part.curves))
 
         self.bone_names = unique_names((name, name) for name in bones)
-        self.action_names = unique_names((key, name) for key, name, _ in self.animations)
+        names = unique_names((i, animation.name) for i, animation in enumerate(self.animations))
+        self.animations = [animation._replace(name=names[i]) for i, animation in enumerate(self.animations)]
 
     def collect_animations(self):
-        """List (key, name, bone curves) of every action that moves bones.
+        """List every action that moves bones.
 
         Since Blender 4.4 an action holds one set of curves per slot. Slots that
         move different bones play together, so they go in the same animation.
         Slots that move the same bones can't, so they get an animation each.
         """
-        used_slots = {
-            (ob.animation_data.action, ob.animation_data.action_slot_handle)
-            for ob in self.armatures if ob.animation_data and ob.animation_data.action
-        }
+        self.users = self.collect_users()
         animations = []
 
         for action in bpy.data.actions:
             found = []
 
             # The slots of the exported armatures keep the plain action name
-            for bag in sorted(action_channelbags(action), key=lambda bag: (action, bag.slot_handle) not in used_slots):
-                curves = bone_curves(bag)
+            for bag in sorted(action_channelbags(action), key=lambda bag: (action, bag.slot_handle) not in self.users):
+                part = self.animation_part(action, bag)
 
-                if not curves:
+                if not part:
                     continue
 
-                if found and not any(curves.keys() & other.keys() for _, _, other in found):
-                    found[0][2].update(curves)
-                elif found:
-                    found.append(((action, bag.slot_handle), '%s_%s' % (action.name, bag.slot.name_display), curves))
+                if found and not any(part.bones & other.bones for animation in found for other in animation.parts):
+                    found[0].slots.append(bag.slot_handle)
+                    found[0].parts.append(part)
                 else:
-                    found.append(((action, bag.slot_handle), action.name, curves))
+                    name = '%s_%s' % (action.name, bag.slot.name_display) if found else action.name
+                    found.append(Animation(action, [bag.slot_handle], name, [part]))
 
             animations += found
 
         return animations
+
+    def collect_users(self):
+        """Which exported armature uses each action slot."""
+        users = {}
+
+        for ob in self.armatures:
+            data = ob.animation_data
+
+            if data:
+                strips = [strip for track in data.nla_tracks for strip in track.strips]
+
+                for user in (data, *strips):
+                    if user.action:
+                        users.setdefault((user.action, user.action_slot_handle), ob)
+
+        return users
+
+    def animation_part(self, action, bag):
+        curves = bone_curves(bag)
+        bones = set(curves)
+
+        if self.settings.bake_animation:
+            # Custom properties can move bones too, through drivers
+            bones |= {bpy.utils.unescape_identifier(match.group(1)) for match in (
+                BONE_PATH.match(curve.data_path) for curve in bag.fcurves if not curve.mute) if match}
+
+        if not bones:
+            return None
+
+        armature = self.users.get((action, bag.slot_handle))
+
+        if not armature:
+            # Nobody uses this action now, so it's for the armature that has its bones
+            armature = max(self.armatures, key=lambda ob: len(bones & set(ob.data.bones.keys())), default=None)
+
+            if armature and not bones & set(armature.data.bones.keys()):
+                armature = None
+
+        if armature and self.settings.bake_animation:
+            bones = set(armature.data.bones.keys())
+
+        return Part(armature, bag, curves, bones)
 
     # Writing
 
@@ -280,21 +448,38 @@ class Exporter:
         self.write('# www.blender.org')
 
         if self.settings.include_geometry:
-            self.depsgraph = self.context.evaluated_depsgraph_get()
-
-            for ob in self.armatures:
-                self.write_armature(ob)
-
-            for ob, armature in self.meshes:
-                self.write_mesh(ob, armature)
+            self.write_geometry()
 
         if self.settings.include_keyframes:
             self.write('# Animation data')
 
-            for key, _, curves in self.animations:
-                self.write_animation(self.action_names[key], curves)
+            for animation in self.animations:
+                self.write_animation(animation)
 
         return '\n'.join(self.lines) + '\n'
+
+    def write_geometry(self):
+        # In rest position, so modifiers and bone parents don't add the current pose
+        poses = {ob.data: ob.data.pose_position for ob in self.armatures}
+
+        try:
+            for data in poses:
+                data.pose_position = 'REST'
+
+            self.context.view_layer.update()
+            self.depsgraph = self.context.evaluated_depsgraph_get()
+            self.joined = None
+
+            for ob in self.armatures:
+                self.write_armature(ob)
+
+            for ob, armature, bone in self.meshes:
+                self.write_mesh(ob, armature, bone)
+        finally:
+            for data, position in poses.items():
+                data.pose_position = position
+
+            self.context.view_layer.update()
 
     def write_armature(self, ob):
         self.write('# Armature data')
@@ -303,10 +488,9 @@ class Exporter:
         animation_data = ob.animation_data
 
         if animation_data and animation_data.action:
-            name = self.action_names.get((animation_data.action, animation_data.action_slot_handle))
-
-            if name:
-                self.write('arm_action %s' % name)
+            for animation in self.animations:
+                if animation.action == animation_data.action and animation_data.action_slot_handle in animation.slots:
+                    self.write('arm_action %s' % animation.name)
 
         matrix = self.settings.global_matrix @ ob.matrix_world
 
@@ -317,38 +501,47 @@ class Exporter:
 
             self.write('arm_bone %s %s %f %f %f %s' % (self.bone_names[bone.name], parent, *tail, values))
 
-    def write_mesh(self, ob, armature):
-        mesh = ob.to_mesh(preserve_all_data_layers=True, depsgraph=self.depsgraph)
+    def write_mesh(self, ob, armature, bone):
+        source = ob.evaluated_get(self.depsgraph) if self.settings.apply_modifiers else ob
+        mesh = source.to_mesh(preserve_all_data_layers=True, depsgraph=self.depsgraph)
 
         try:
             if mesh:
                 mesh.calc_loop_triangles()
 
                 if len(mesh.loop_triangles):
-                    self.write('# Mesh data')
-                    self.write('o %s' % self.mesh_names[ob])
+                    # BBS loads a single mesh, so the next ones go on where the first ended
+                    if not self.settings.join_meshes or not armature or armature != self.joined:
+                        self.write('# Mesh data')
+                        self.write('o %s' % self.mesh_names[ob])
 
-                    if armature:
-                        self.write('o_arm %s' % self.armature_names[armature])
+                        if armature:
+                            self.write('o_arm %s' % self.armature_names[armature])
 
-                    self.write_mesh_data(ob, mesh, self.settings.global_matrix @ ob.matrix_world, armature)
+                    self.joined = armature
+                    self.write_mesh_data(source, mesh, armature, bone)
         finally:
-            ob.to_mesh_clear()
+            source.to_mesh_clear()
 
-    def write_mesh_data(self, ob, mesh, matrix, armature):
+    def write_mesh_data(self, ob, mesh, armature, bone):
+        matrix = self.settings.global_matrix @ ob.matrix_world
         transform = np.array(matrix)
         linear = transform[:3, :3]
 
         # Vertices and their weights
         positions = read(mesh.vertices, 'co', 3) @ linear.T + transform[:3, 3]
 
+        if bone:
+            groups = {}
+        else:
+            deforming = {bone.name for bone in armature.data.bones if bone.use_deform} if armature else ()
+            groups = {group.index: group.name for group in ob.vertex_groups if group.name in deforming}
+
         for position, vertex in zip(positions.tolist(), mesh.vertices):
             self.write('v %.6f %.6f %.6f' % tuple(position))
 
-            # Both mods look weights up in the mesh's armature, so without one they fail
-            if armature:
-                for name, weight in self.vertex_weights(ob, vertex):
-                    self.write('vw %s %.6f' % (name, weight))
+            for name, weight in [(bone, 1)] if bone else vertex_weights(vertex, groups):
+                self.write('vw %s %.6f' % (self.bone_names[name], weight))
 
         # Triangles, sorted by material so people can control the drawing order
         triangles = mesh.loop_triangles
@@ -395,54 +588,266 @@ class Exporter:
         self.uv_offset += len(uvs)
         self.normal_offset += len(normals)
 
-    def vertex_weights(self, ob, vertex):
-        """List (exported bone name, weight) of a vertex."""
-        groups = ob.vertex_groups
-        weights = []
+    def write_animation(self, animation):
+        action = animation.action
+        curves = [curve for part in animation.parts for curve in part.bag.fcurves if not curve.mute]
+        start, end = action.frame_range if action.use_frame_range else curves_range(curves)
+        offset = start if self.settings.start_at_zero else 0
 
-        for item in vertex.groups:
-            if item.group < len(groups):
-                name = groups[item.group].name
-                weights.append((self.bone_names.get(name) or name_compat(name), item.weight))
+        self.write('an %s' % animation.name)
 
-        return weights
+        for part in animation.parts:
+            if self.settings.bake_animation and part.armature:
+                bones = self.bake(action, part, start, end)
+            else:
+                self.check_bake(part.armature)
+                bones = {}
 
-    def write_animation(self, name, curves):
-        self.write('an %s' % name)
+                for name, group in part.curves.items():
+                    pose_bone = part.armature.pose.bones.get(name) if part.armature else None
+                    bones[name] = self.bone_channels(pose_bone, group, start, end)
 
-        for bone, group in curves.items():
-            self.write('ao %s' % self.bone_names[bone])
+            for name, channels in bones.items():
+                if channels:
+                    self.write('ao %s' % self.bone_names[name])
 
-            for path, index, keys in self.bone_channels(group):
-                self.write('ag %s %d' % (path, index))
+                for path, index, keys in channels:
+                    self.write('ag %s %d' % (path, index))
 
-                for key in keys:
-                    self.write_key(key)
+                    for key in keys:
+                        self.write_key(key, offset)
 
-    def bone_channels(self, curves):
-        """List (channel name, axis, keys) of the curves the mods can play."""
+    def bone_channels(self, pose_bone, curves, start, end):
+        """List (channel name, axis, keys) of a bone, in the way the mods can play it."""
+        mode, rotation = rotation_property(pose_bone, curves)
+        rotations = {}
         channels = []
 
+        if any(prop in ROTATIONS and prop != rotation for prop, _ in curves):
+            self.warn('Some rotation keys of bone "%s" were left out, because its rotation mode is %s' % (
+                pose_bone.name if pose_bone else '?', mode))
+
         for prop, curve in curves:
-            if prop not in CHANNELS:
+            if prop == rotation and mode != 'XYZ':
+                rotations[curve.array_index] = curve
+                continue
+
+            if prop not in CHANNELS or prop in ROTATIONS and prop != rotation:
+                continue
+
+            # Blender ignores the location of a bone that is connected to its parent
+            if prop == 'location' and pose_bone and pose_bone.bone.use_connect and pose_bone.parent:
                 continue
 
             path, default = CHANNELS[prop]
-            keys = curve_keys(curve)
+
+            if is_playable(curve):
+                keys = curve_keys(curve)
+            else:
+                frames = sample_frames([curve], start, end, self.context.scene.render)
+                keys = linear_keys(frames, [curve.evaluate(frame) for frame in frames])
 
             if not is_default(keys, default):
                 channels.append((path, curve.array_index, keys))
 
+        if rotations:
+            channels += self.converted_rotation(mode, rotations, start, end)
+
         return channels
 
-    def write_key(self, key):
+    def converted_rotation(self, mode, curves, start, end):
+        """The mods only know XYZ rotations, so the others are converted step by step."""
+        values = {
+            'QUATERNION': [1, 0, 0, 0],
+            'AXIS_ANGLE': [0, 0, 1, 0],
+        }.get(mode, [0, 0, 0])
+        frames = sample_frames(curves.values(), start, end, self.context.scene.render)
+        rotations = []
+
+        for frame in frames:
+            for index, curve in curves.items():
+                values[index] = curve.evaluate(frame)
+
+            # Staying close to the previous angles avoids sudden full turns
+            rotations.append(rotation_matrix(mode, values).to_euler('XYZ', *rotations[-1:]))
+
+        return sampled_channels('rotation', frames, rotations, 0)
+
+    def check_bake(self, ob):
+        """Warn when something other than keys moves the bones."""
+        if not ob:
+            return
+
+        drivers = ob.animation_data.drivers if ob.animation_data else ()
+
+        if (
+            any(BONE_CURVE.match(driver.data_path) for driver in drivers)
+            or any(not constraint.mute for bone in ob.pose.bones for constraint in bone.constraints)
+            or any(bone.parent and (not bone.use_inherit_rotation or bone.inherit_scale != 'FULL')
+                   or not bone.use_local_location for bone in ob.data.bones)
+        ):
+            self.warn('"%s" uses constraints, drivers or special bone settings. '
+                      'Turn on Bake Animation to include their motion' % ob.name)
+
+    def bake(self, action, part, start, end):
+        """Play an action in Blender and record how every bone moves."""
+        ob = part.armature
+        curves = [curve for curve in part.bag.fcurves if not curve.mute]
+        frames = sample_frames(curves, start, end, self.context.scene.render)
+        locations, rotations, scales = ({bone.name: [] for bone in ob.pose.bones} for _ in range(3))
+
+        with played_action(self.context.scene, ob, action, part.bag):
+            for frame in frames:
+                whole = math.floor(frame)
+                self.context.scene.frame_set(whole, subframe=frame - whole)
+                evaluated = ob.evaluated_get(self.context.evaluated_depsgraph_get())
+
+                for bone in evaluated.pose.bones:
+                    location, rotation, scale = local_matrix(bone).decompose()
+                    previous = rotations[bone.name][-1:]
+
+                    # A bone scaled down to nothing has no rotation
+                    if previous and min(map(abs, scale)) < TOLERANCE:
+                        rotation = previous[0]
+                    else:
+                        rotation = rotation.to_euler('XYZ', *previous)
+
+                    locations[bone.name].append(location)
+                    rotations[bone.name].append(rotation)
+                    scales[bone.name].append(scale)
+
+        return {
+            name: [
+                *sampled_channels('location', frames, locations[name], 0),
+                *sampled_channels('rotation', frames, rotations[name], 0),
+                *sampled_channels('scale', frames, scales[name], 1),
+            ]
+            for name in locations
+        }
+
+    def write_key(self, key, offset):
         render = self.context.scene.render
         ticks = TICKS_PER_SECOND * render.fps_base / render.fps
-        time = key.frame * ticks
+        time, left, right = ((frame - offset) * ticks for frame in (key.frame, key.left_x, key.right_x))
 
         self.write('kf %s %f %s %f %f %f %f' % (
-            int(time) if self.settings.whole_ticks else '%f' % time, key.value, key.interpolation,
-            key.left_x * ticks, key.left_y, key.right_x * ticks, key.right_y))
+            int(time) if self.settings.whole_ticks else '%f' % time,
+            key.value, key.interpolation, left, key.left_y, right, key.right_y))
+
+
+def vertex_weights(vertex, groups):
+    """The strongest bones of a vertex as (name, weight), adding up to 1 like in Blender."""
+    weights = [(groups[item.group], item.weight) for item in vertex.groups if item.group in groups and item.weight > 0]
+    weights = sorted(weights, key=lambda item: -item[1])[:MAX_WEIGHTS]
+    total = sum(weight for _, weight in weights)
+    weights = [(name, weight) for name, weight in weights if weight / total >= MIN_WEIGHT]
+    total = sum(weight for _, weight in weights)
+
+    return [(name, weight / total) for name, weight in weights]
+
+
+def sampled_channels(path, frames, samples, default):
+    channels = []
+
+    for index, values in enumerate(zip(*samples)):
+        keys = linear_keys(frames, values)
+
+        if not is_default(keys, default):
+            channels.append((path, index, keys))
+
+    return channels
+
+
+def local_matrix(pose_bone):
+    """How a bone moved from its rest position, seen from its parent, like the mods apply it."""
+    rest = pose_bone.bone.matrix_local
+    matrix = pose_bone.matrix
+
+    if pose_bone.parent:
+        rest = pose_bone.parent.bone.matrix_local.inverted_safe() @ rest
+        matrix = pose_bone.parent.matrix.inverted_safe() @ matrix
+
+    return rest.inverted_safe() @ matrix
+
+
+@contextmanager
+def played_action(scene, ob, action, bag):
+    """Make an armature play only the given action, from its rest pose, and put everything back after."""
+    created = not ob.animation_data
+    data = ob.animation_data_create()
+    position = ob.data.pose_position
+    frame = scene.frame_current, scene.frame_subframe
+    tweaking = data.use_tweak_mode
+
+    if tweaking:
+        data.use_tweak_mode = False
+
+    settings = ('use_nla', 'action_influence', 'action_blend_type', 'action_extrapolation')
+    before = [getattr(data, name) for name in settings]
+    used = data.action, data.action_slot
+    transforms = ('location', 'rotation_quaternion', 'rotation_axis_angle', 'rotation_euler', 'scale', 'rotation_mode')
+    pose = [(bone, name, copy_value(getattr(bone, name))) for bone in ob.pose.bones for name in transforms]
+    paths = {curve.data_path for curve in bag.fcurves if not curve.data_path.endswith(transforms)}
+    others = [(path, value) for path in paths if (value := read_property(ob, path)) is not None]
+
+    try:
+        ob.data.pose_position = 'POSE'
+        data.action = action
+        data.action_slot = bag.slot
+
+        for name, value in zip(settings, (False, 1, 'REPLACE', 'HOLD')):
+            setattr(data, name, value)
+
+        # Bones without keys would keep the pose of the last action
+        for bone in ob.pose.bones:
+            bone.matrix_basis = Matrix()
+
+        yield
+    finally:
+        data.action = used[0]
+
+        if used[0]:
+            data.action_slot = used[1]
+
+        for name, value in zip(settings, before):
+            setattr(data, name, value)
+
+        for path, value in others:
+            write_property(ob, path, value)
+
+        for bone, name, value in pose:
+            setattr(bone, name, value)
+
+        if tweaking:
+            data.use_tweak_mode = True
+
+        if created:
+            ob.animation_data_clear()
+
+        ob.data.pose_position = position
+        scene.frame_set(frame[0], subframe=frame[1])
+
+
+def copy_value(value):
+    return tuple(value) if hasattr(value, '__len__') and not isinstance(value, str) else value
+
+
+def read_property(ob, path):
+    try:
+        return copy_value(ob.path_resolve(path))
+    except ValueError:
+        # Curves can be left over from a bone or a property that is gone
+        return None
+
+
+def write_property(ob, path, value):
+    owner, name, custom_owner, custom_name = PROPERTY_PATH.match(path).groups()
+
+    if name:
+        setattr(ob.path_resolve(owner) if owner else ob, name, value)
+    else:
+        owner = ob.path_resolve(custom_owner) if custom_owner else ob
+        owner[bpy.utils.unescape_identifier(custom_name)] = value
 
 
 def read(collection, attribute, width, dtype=np.float32):

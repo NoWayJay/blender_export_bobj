@@ -1,7 +1,20 @@
 """Small scenes for the tests."""
 
+import os
+import tempfile
+
 import bmesh
 import bpy
+
+from bobj import Model
+
+
+def export(**options):
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'model.bobj')
+        assert bpy.ops.export_scene.bobj(filepath=path, **options) == {'FINISHED'}
+
+        return Model(path)
 
 
 def reset(fps=20, fps_base=1.0):
