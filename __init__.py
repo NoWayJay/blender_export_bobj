@@ -52,6 +52,29 @@ class ExportBOBJ(bpy.types.Operator, ExportHelper):
         description="Include actions in the file",
         default=True,
     )
+    apply_modifiers: BoolProperty(
+        name="Apply Modifiers",
+        description="Export meshes with their modifiers, like Mirror and Subdivision, as seen in the viewport. "
+                    "The Armature modifier always stays animated",
+        default=True,
+    )
+    join_meshes: BoolProperty(
+        name="Join Meshes",
+        description="Put all meshes of an armature together in one, under the name of the first. "
+                    "BBS shows only one mesh. Turn it off for S&B models with a texture per mesh",
+        default=True,
+    )
+    start_at_zero: BoolProperty(
+        name="Start at Zero",
+        description="Move every action so it starts at once, instead of waiting for the frame of its first key",
+        default=True,
+    )
+    bake_animation: BoolProperty(
+        name="Bake Animation",
+        description="Record how the bones really move, including constraints (IK), drivers and special bone settings. "
+                    "Makes a bigger file and takes longer",
+        default=False,
+    )
     whole_ticks: BoolProperty(
         name="Whole Ticks",
         description="Cut keyframe times down to whole Minecraft ticks, like older versions of this add-on. "
